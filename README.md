@@ -120,13 +120,62 @@ using Huge = ae::FixedPoint<std::uint8_t, 1000000.0>;
 So the point may be many bits beyond an 8-bit value in either direction.
 For tiny ranges, the raw byte becomes a fine fractional value. For huge ranges, the raw byte becomes a coarse bucket index.
 
-Signed storage uses a symmetric raw range around zero. For example, `std::int8_t` uses `-127..+127`, not the full `INT8_MIN..INT8_MAX` asymmetry.
+Signed storage through 32 bits uses a symmetric raw range around zero.
+For example, `std::int8_t` uses `-127..+127`. Built-in 64-bit storage
+supports every raw bit pattern, including `INT64_MIN` and `UINT64_MAX`.
+Logical constructors and factories still use the declared range. With signed
+storage it is symmetric about zero, even when the raw range has one extra
+negative code.
 
-FixedPoint supports representations up to 32 bits. Runtime arithmetic uses
-operands up to 32 bits, with two 32-bit limbs where a product or dividend
-needs more space. Choose an explicit result with `AddTo`, `SubTo`, or
-`MulTo` when mixing a full-range unsigned 32-bit value with a signed value.
-Floating-point appears only at compile-time or parse/debug boundaries.
+```cpp
+using Q32 = ae::FixedPoint<std::int64_t, 2147483647>;
+static_assert(Q32::kScaleExp == -32);
+static_assert(sizeof(Q32) == 8);
+
+constexpr auto amount = Q32::FromRatio(12345, 100);
+constexpr auto twice = ae::AddTo<Q32>(amount, amount);
+constexpr auto half = ae::DivTo<Q32>(amount, Q32{2});
+```
+
+This signed 32.32 format has a quantum of `2^-32`. The raw range represents
+`-2^31` through `2^31 - 2^-32`. Declaring a positive `Max` of `2^31`
+selects a coarser scale so the positive endpoint fits.
+
+Use the existing `+`, `-`, and `*` operators for derived result ranges,
+and `AddTo`, `SubTo`, `MulTo`, or `DivTo` to select a result type. Wider
+operations round to the nearest raw code with ties away from zero and saturate
+at the result type's raw limits. Conversions use `Cast`. Use an explicit
+result type when mixing a full-range unsigned 64-bit value with signed storage.
+A derived bound needing more than 64 significant bits is rounded up for scale
+selection. For bound metadata, `kMaxBinaryExp` supplies the binary exponent
+in `(kMaxNum / kMaxDen) * 2^kMaxBinaryExp`.
+
+With `ae-numeric/wire_io.h`, `ae::Serialize` and `ae::Deserialize<T>` use
+exactly eight little-endian bytes for 64-bit storage. The wire contains the
+raw integer bits, so the sender and receiver agree on `Rep` and `Max`.
+Short input returns zero bytes read. With `ae-numeric/text_io.h`, `ToChars`
+writes an exact decimal and `FromChars` rounds decimal input to the nearest
+raw code. Use `MaxTextSize<T>()` to size a buffer.
+
+Run the numeric suite on Windows with MSVC from the repository root.
+
+```powershell
+cmake -S . -B build-msvc -G "Visual Studio 18 2026" -A x64 -DAE_NUMERIC_INSTALL=OFF
+cmake --build build-msvc --config Release --parallel
+ctest --test-dir build-msvc -C Release --output-on-failure
+```
+
+On Linux, run the suite with UBSan. Set `CC=clang CXX=clang++` before
+configuring a separate build directory to test with Clang.
+
+```sh
+cmake -S . -B build-gcc -DCMAKE_BUILD_TYPE=Release -DAE_ENABLE_UBSAN=ON -DAE_NUMERIC_INSTALL=OFF
+cmake --build build-gcc --parallel
+ctest --test-dir build-gcc --output-on-failure
+```
+
+To run the 64-bit regression cases only, add
+`-R 'fixed-point-64|construct_fixed_point_64_out_of_range'` to CTest.
 
 ---
 

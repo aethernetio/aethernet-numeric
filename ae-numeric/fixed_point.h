@@ -45,6 +45,7 @@
 #include <utility>
 
 #include "ae-numeric/decimal.h"
+#include "ae-numeric/details/fixed_point_wide.h"
 #include "ae-numeric/integer_math.h"
 #include "ae-numeric/numeric_traits.h"
 #include "ae-numeric/runtime_numeric_traits.h"
@@ -371,8 +372,14 @@ template <typename ToR, typename FromR>
 constexpr ToR ConvertRawScaleTo(FromR raw, int source_scale_exp,
                                 int target_scale_exp, ToR raw_min,
                                 ToR raw_max) {
-  static_assert(sizeof(ToR) <= 4 && sizeof(FromR) <= 4);
-  if constexpr (std::is_signed_v<ToR> && std::is_signed_v<FromR>) {
+  if constexpr (sizeof(ToR) == 8 || sizeof(FromR) == 8) {
+    const auto delta =
+        static_cast<std::int64_t>(source_scale_exp) - target_scale_exp;
+    const int shift =
+        static_cast<int>(std::clamp<std::int64_t>(delta, -129, 129));
+    return ScaleMagnitude({0, Magnitude64(raw)}, shift, IsNegative(raw),
+                          raw_min, raw_max);
+  } else if constexpr (std::is_signed_v<ToR> && std::is_signed_v<FromR>) {
     return static_cast<ToR>(
         ConvertRawScale(static_cast<std::int32_t>(raw), source_scale_exp,
                         target_scale_exp, static_cast<std::int32_t>(raw_min),
@@ -548,20 +555,24 @@ struct StorageForDigits;
 
 template <int kDigits>
 struct StorageForDigits<false, kDigits> {
-  static_assert(kDigits <= 32, "PromoteRep exceeds 32 bits");
+  static_assert(kDigits <= 64, "PromoteRep exceeds 64 bits");
 
   using type = std::conditional_t<
       (kDigits <= 8), std::uint8_t,
-      std::conditional_t<(kDigits <= 16), std::uint16_t, std::uint32_t>>;
+      std::conditional_t<
+          (kDigits <= 16), std::uint16_t,
+          std::conditional_t<(kDigits <= 32), std::uint32_t, std::uint64_t>>>;
 };
 
 template <int kDigits>
 struct StorageForDigits<true, kDigits> {
-  static_assert(kDigits <= 31, "Use an explicit signed result type");
+  static_assert(kDigits <= 63, "Use an explicit signed result type");
 
   using type = std::conditional_t<
       (kDigits <= 7), std::int8_t,
-      std::conditional_t<(kDigits <= 15), std::int16_t, std::int32_t>>;
+      std::conditional_t<
+          (kDigits <= 15), std::int16_t,
+          std::conditional_t<(kDigits <= 31), std::int32_t, std::int64_t>>>;
 };
 
 template <typename RepA, typename RepB>
@@ -572,6 +583,10 @@ struct PromoteIntegralRep {
       std::numeric_limits<RepA>::digits > std::numeric_limits<RepB>::digits
           ? std::numeric_limits<RepA>::digits
           : std::numeric_limits<RepB>::digits;
+
+  static_assert(!(kIsSigned && kDigits == 32 && sizeof(RepA) <= 4 &&
+                  sizeof(RepB) <= 4),
+                "Use an explicit signed result type");
 
   using type = typename StorageForDigits<kIsSigned, kDigits>::type;
 };
@@ -607,8 +622,10 @@ class FixedPoint {
   using rep_type = Rep;
   using rep_value_type = typename numeric_traits<Rep>::rep_value_type;
 
-  static_assert(sizeof(rep_value_type) <= 4,
-                "FixedPoint supports representations up to 32 bits");
+  static constexpr bool kIsWide = sizeof(rep_value_type) == 8;
+  static_assert(sizeof(rep_value_type) <= 4 ||
+                    (kIsWide && std::is_integral_v<Rep>),
+                "64-bit FixedPoint requires built-in integral storage");
 
   static constexpr auto kDeclaredMax = Max;
   static constexpr auto kRequiredMax = Max;
@@ -616,7 +633,9 @@ class FixedPoint {
   static constexpr rep_value_type kStorageRawMax = numeric_traits<Rep>::kRawMax;
   static constexpr rep_value_type kRawMax = kStorageRawMax;
   static constexpr rep_value_type kRawMin = std::invoke([]() constexpr {
-    if constexpr (kIsSigned) {
+    if constexpr (kIsWide && kIsSigned) {
+      return std::numeric_limits<rep_value_type>::min();
+    } else if constexpr (kIsSigned) {
       return static_cast<rep_value_type>(
           -static_cast<std::int64_t>(kStorageRawMax));
     } else {
@@ -624,23 +643,65 @@ class FixedPoint {
     }
   });
 
-  static_assert(BoundRatio<Max>::kIsPositive,
+ private:
+  // Keep structural wide bounds out of the legacy rational templates.
+  static constexpr auto kLegacyBound = [] {
+    if constexpr (kIsWide)
+      return 1;
+    else
+      return Max;
+  }();
+
+  static constexpr auto kBinaryBound = [] {
+    if constexpr (kIsWide)
+      return fixed_point_internal::WideBound<Max>();
+    else
+      return fixed_point_internal::BinaryBound{};
+  }();
+  static_assert(kIsWide ? kBinaryBound.significand > 0
+                        : BoundRatio<kLegacyBound>::kIsPositive,
                 "FixedPoint Max must be positive");
 
-  static constexpr std::int64_t kMaxNum = BoundRatio<Max>::num;
-  static constexpr std::int64_t kMaxDen = BoundRatio<Max>::den;
+ public:
+  // Declared Max = (kMaxNum / kMaxDen) * 2^kMaxBinaryExp.
+  static constexpr int kMaxBinaryExp = kBinaryBound.exponent;
 
-  static constexpr int kScaleExp = fixed_point_internal::ComputeScaleExp(
-      static_cast<std::int64_t>(kStorageRawMax), kMaxNum, kMaxDen);
+  static constexpr auto kMaxNum = [] {
+    if constexpr (kIsWide)
+      return kBinaryBound.significand;
+    else
+      return BoundRatio<kLegacyBound>::num;
+  }();
+  static constexpr auto kMaxDen = [] {
+    if constexpr (kIsWide)
+      return std::uint64_t{1};
+    else
+      return BoundRatio<kLegacyBound>::den;
+  }();
+
+  static constexpr int kScaleExp = [] {
+    if constexpr (kIsWide) {
+      return fixed_point_internal::WideScaleExp(kRawMax, kBinaryBound);
+    } else {
+      return fixed_point_internal::ComputeScaleExp(
+          static_cast<std::int64_t>(kStorageRawMax), kMaxNum, kMaxDen);
+    }
+  }();
 
   static constexpr int kFractionBits = kScaleExp < 0 ? -kScaleExp : 0;
   static constexpr int kLeftShift = kScaleExp > 0 ? kScaleExp : 0;
 
   constexpr FixedPoint() = default;
 
-  static constexpr fixed_point_internal::Rational kRepresentableMaxRational =
-      fixed_point_internal::ScaleRationalByPow2(
+  static constexpr auto kRepresentableMaxRational = [] {
+    if constexpr (kIsWide) {
+      return fixed_point_internal::BinaryBound{
+          static_cast<std::uint64_t>(kRawMax), kScaleExp};
+    } else {
+      return fixed_point_internal::ScaleRationalByPow2(
           {static_cast<std::int64_t>(kStorageRawMax), 1}, kScaleExp);
+    }
+  }();
 
   static constexpr rep_value_type ClampRaw(rep_value_type raw) {
     return fixed_point_internal::ClampRaw(raw, kRawMin, kRawMax);
@@ -648,13 +709,23 @@ class FixedPoint {
 
   static constexpr rep_value_type AlignRawFromScale(rep_value_type raw,
                                                     int source_scale_exp) {
-    return fixed_point_internal::ConvertRawScale(raw, source_scale_exp,
-                                                 kScaleExp, kRawMin, kRawMax);
+    if constexpr (kIsWide) {
+      return fixed_point_internal::ConvertRawScaleTo<rep_value_type>(
+          raw, source_scale_exp, kScaleExp, kRawMin, kRawMax);
+    } else {
+      return fixed_point_internal::ConvertRawScale(raw, source_scale_exp,
+                                                   kScaleExp, kRawMin, kRawMax);
+    }
   }
 
   template <typename Other>
   static constexpr rep_value_type AlignRawFrom(const Other& other) {
-    return AlignRawFromScale(other.RawValue(), Other::kScaleExp);
+    if constexpr (kIsWide || sizeof(decltype(other.RawValue())) == 8) {
+      return fixed_point_internal::ConvertRawScaleTo<rep_value_type>(
+          other.RawValue(), Other::kScaleExp, kScaleExp, kRawMin, kRawMax);
+    } else {
+      return AlignRawFromScale(other.RawValue(), Other::kScaleExp);
+    }
   }
 
   static constexpr FixedPoint FromRaw(Rep raw) {
@@ -667,25 +738,41 @@ class FixedPoint {
 
   template <std::integral N, std::integral D>
   static constexpr FixedPoint FromRatio(N num, D den) {
-    constexpr auto max_num = static_cast<std::uint32_t>(kMaxNum);
-    constexpr auto max_den = static_cast<std::uint32_t>(kMaxDen);
-    static_assert(kMaxNum <= std::numeric_limits<std::uint32_t>::max() &&
-                  kMaxDen <= std::numeric_limits<std::uint32_t>::max());
-    const bool negative = num < N{0};
-    if constexpr (!kIsSigned) {
-      if (negative) {
-        return FixedPoint{};
+    if constexpr (kIsWide) {
+      const bool negative = fixed_point_internal::IsNegative(num);
+      if (!kIsSigned && negative) return {};
+      const auto magnitude = fixed_point_internal::Magnitude64(num);
+      const auto denominator =
+          den > D{0} ? static_cast<std::uint64_t>(den) : std::uint64_t{1};
+      if (!fixed_point_internal::WithinBound(magnitude, denominator,
+                                             kBinaryBound)) {
+        return FromRaw(RawDeclaredMax(negative));
       }
+      return FromRaw(fixed_point_internal::ScaleRatio(
+          magnitude, denominator, -kScaleExp, negative, kRawMin, kRawMax));
+    } else {
+      constexpr auto max_num = static_cast<std::uint32_t>(kMaxNum);
+      constexpr auto max_den = static_cast<std::uint32_t>(kMaxDen);
+      static_assert(kMaxNum <= std::numeric_limits<std::uint32_t>::max() &&
+                    kMaxDen <= std::numeric_limits<std::uint32_t>::max());
+      const bool negative = num < N{0};
+      if constexpr (!kIsSigned) {
+        if (negative) {
+          return FixedPoint{};
+        }
+      }
+      auto magnitude = fixed_point_internal::MagnitudeAsU32(num);
+      auto denominator =
+          den > 0 ? fixed_point_internal::MagnitudeAsU32(den) : 1U;
+      if (integer_math::CmpMulU32(magnitude, max_den, max_num, denominator) >
+          0) {
+        magnitude = max_num;
+        denominator = max_den;
+      }
+      return FromRaw(fixed_point_internal::RepFromRawValue<Rep>(
+          fixed_point_internal::RawFromRatioAtScale32(
+              magnitude, denominator, negative, kScaleExp, kRawMin, kRawMax)));
     }
-    auto magnitude = fixed_point_internal::MagnitudeAsU32(num);
-    auto denominator = den > 0 ? fixed_point_internal::MagnitudeAsU32(den) : 1U;
-    if (integer_math::CmpMulU32(magnitude, max_den, max_num, denominator) > 0) {
-      magnitude = max_num;
-      denominator = max_den;
-    }
-    return FromRaw(fixed_point_internal::RepFromRawValue<Rep>(
-        fixed_point_internal::RawFromRatioAtScale32(
-            magnitude, denominator, negative, kScaleExp, kRawMin, kRawMax)));
   }
 
   template <std::integral T>
@@ -705,37 +792,59 @@ class FixedPoint {
 
   template <std::integral T>
   static constexpr std::optional<FixedPoint> TryFromRuntimeInteger(T value) {
-    constexpr auto limit = static_cast<std::uint32_t>(kMaxNum / kMaxDen);
-    if constexpr (!kIsSigned && std::is_signed_v<T>) {
-      if (value < 0) {
+    if constexpr (kIsWide) {
+      if ((!kIsSigned && fixed_point_internal::IsNegative(value)) ||
+          !fixed_point_internal::WithinBound(
+              fixed_point_internal::Magnitude64(value), 1, kBinaryBound)) {
         return std::nullopt;
       }
-    }
-    if constexpr (sizeof(T) > 4) {
-      if (value > static_cast<T>(limit)) {
-        return std::nullopt;
-      }
-      if constexpr (std::is_signed_v<T>) {
-        if (value < -static_cast<T>(limit)) {
+      return FromRatio(value, 1);
+    } else {
+      constexpr auto limit = static_cast<std::uint32_t>(kMaxNum / kMaxDen);
+      if constexpr (!kIsSigned && std::is_signed_v<T>) {
+        if (value < 0) {
           return std::nullopt;
         }
       }
+      if constexpr (sizeof(T) > 4) {
+        if (value > static_cast<T>(limit)) {
+          return std::nullopt;
+        }
+        if constexpr (std::is_signed_v<T>) {
+          if (value < -static_cast<T>(limit)) {
+            return std::nullopt;
+          }
+        }
+      }
+      if (fixed_point_internal::MagnitudeAsU32(value) > limit) {
+        return std::nullopt;
+      }
+      return FromRatio(value, 1);
     }
-    if (fixed_point_internal::MagnitudeAsU32(value) > limit) {
-      return std::nullopt;
-    }
-    return FromRatio(value, 1);
   }
 
   static consteval FixedPoint FromDouble(double value) {
-    const auto rational = fixed_point_internal::DoubleToRational(value);
-    return FixedPoint(fixed_point_internal::logical_storage_t{}, rational.num,
-                      rational.den);
+    if constexpr (kIsWide) {
+      return FromWideDouble(value, false);
+    } else {
+      const auto rational = fixed_point_internal::DoubleToRational(value);
+      return FixedPoint(fixed_point_internal::logical_storage_t{}, rational.num,
+                        rational.den);
+    }
   }
 
   // Ordinary numeric construction is consteval: constants are bound-checked at
   // compile time and runtime values are rejected, so there is no silent clamp.
   template <std::integral T>
+    requires(kIsWide)
+  consteval FixedPoint(T logical) : FixedPoint(FromInteger(logical)) {
+    if (!TryFromRuntimeInteger(logical)) {
+      fixed_point_internal::FixedPointConstantExceedsDeclaredMax();
+    }
+  }
+
+  template <std::integral T>
+    requires(!kIsWide)
   consteval FixedPoint(T logical)
       : FixedPoint(fixed_point_internal::logical_storage_t{},
                    static_cast<std::int64_t>(logical), 1) {
@@ -746,13 +855,17 @@ class FixedPoint {
   }
 
   static consteval FixedPoint MakeFromDouble(double logical) {
-    const auto rational = fixed_point_internal::DoubleToRational(logical);
-    if (!fixed_point_internal::LogicalWithinDeclaredMax<Max, kIsSigned>(
-            rational.num, rational.den)) {
-      fixed_point_internal::FixedPointConstantExceedsDeclaredMax();
+    if constexpr (kIsWide) {
+      return FromWideDouble(logical, true);
+    } else {
+      const auto rational = fixed_point_internal::DoubleToRational(logical);
+      if (!fixed_point_internal::LogicalWithinDeclaredMax<Max, kIsSigned>(
+              rational.num, rational.den)) {
+        fixed_point_internal::FixedPointConstantExceedsDeclaredMax();
+      }
+      return FixedPoint(fixed_point_internal::logical_storage_t{}, rational.num,
+                        rational.den);
     }
-    return FixedPoint(fixed_point_internal::logical_storage_t{}, rational.num,
-                      rational.den);
   }
 
   consteval FixedPoint(double logical) : FixedPoint(MakeFromDouble(logical)) {}
@@ -804,6 +917,31 @@ class FixedPoint {
   }
 
  private:
+  static constexpr rep_value_type RawDeclaredMax(bool negative) {
+    return fixed_point_internal::ScaleMagnitude(
+        {0, kBinaryBound.significand}, kBinaryBound.exponent - kScaleExp,
+        negative, kRawMin, kRawMax);
+  }
+
+  static consteval FixedPoint FromWideDouble(double value, bool checked) {
+    const bool negative = value < 0;
+    const double magnitude = negative ? -value : value;
+    if (!(magnitude <= std::numeric_limits<double>::max())) {
+      fixed_point_internal::FixedPointConstantExceedsDeclaredMax();
+    }
+    const auto binary = fixed_point_internal::FloatAsBinary(magnitude);
+    if ((!kIsSigned && negative) ||
+        fixed_point_internal::CompareScaled(
+            {0, binary.significand}, binary.exponent - kBinaryBound.exponent,
+            {0, kBinaryBound.significand}) > 0) {
+      if (checked) fixed_point_internal::FixedPointConstantExceedsDeclaredMax();
+      return FromRaw(RawDeclaredMax(negative));
+    }
+    return FromRaw(fixed_point_internal::ScaleMagnitude(
+        {0, binary.significand}, binary.exponent - kScaleExp, negative, kRawMin,
+        kRawMax));
+  }
+
   constexpr FixedPoint(fixed_point_internal::raw_storage_t, Rep raw)
       : raw_(fixed_point_internal::RepFromRawValue<Rep>(
             ClampRaw(fixed_point_internal::RepRawValue(raw)))) {}
@@ -936,90 +1074,131 @@ constexpr FixedPoint<ResultRep, ResultMax> FromWideProduct32(
 template <typename ResultRep, auto ResultMax, typename L, typename R>
 constexpr FixedPoint<ResultRep, ResultMax> AddFixedPoint(L lhs, R rhs) {
   using Result = FixedPoint<ResultRep, ResultMax>;
-  using RV = typename Result::rep_value_type;
-  RV const lhs_raw =
-      ConvertRawScaleTo<RV>(lhs.RawValue(), L::kScaleExp, Result::kScaleExp,
-                            Result::kRawMin, Result::kRawMax);
-  RV const rhs_raw =
-      ConvertRawScaleTo<RV>(rhs.RawValue(), R::kScaleExp, Result::kScaleExp,
-                            Result::kRawMin, Result::kRawMax);
-  return Result::FromRaw(RepFromRawValue<ResultRep>(
-      SaturatingAdd32(lhs_raw, rhs_raw, Result::kRawMin, Result::kRawMax)));
+  if constexpr (Result::kIsWide || sizeof(decltype(lhs.RawValue())) == 8 ||
+                sizeof(decltype(rhs.RawValue())) == 8) {
+    const auto a = lhs.RawValue();
+    const auto b = rhs.RawValue();
+    return Result::FromRaw(RepFromRawValue<ResultRep>(
+        AddScaled(Magnitude64(a), L::kScaleExp, IsNegative(a), Magnitude64(b),
+                  R::kScaleExp, IsNegative(b), Result::kScaleExp,
+                  Result::kRawMin, Result::kRawMax)));
+  } else {
+    using RV = typename Result::rep_value_type;
+    RV const lhs_raw =
+        ConvertRawScaleTo<RV>(lhs.RawValue(), L::kScaleExp, Result::kScaleExp,
+                              Result::kRawMin, Result::kRawMax);
+    RV const rhs_raw =
+        ConvertRawScaleTo<RV>(rhs.RawValue(), R::kScaleExp, Result::kScaleExp,
+                              Result::kRawMin, Result::kRawMax);
+    return Result::FromRaw(RepFromRawValue<ResultRep>(
+        SaturatingAdd32(lhs_raw, rhs_raw, Result::kRawMin, Result::kRawMax)));
+  }
 }
 
 template <typename ResultRep, auto ResultMax, typename L, typename R>
 constexpr FixedPoint<ResultRep, ResultMax> SubFixedPoint(L lhs, R rhs) {
   using Result = FixedPoint<ResultRep, ResultMax>;
-  using RV = typename Result::rep_value_type;
-  RV const lhs_raw =
-      ConvertRawScaleTo<RV>(lhs.RawValue(), L::kScaleExp, Result::kScaleExp,
-                            Result::kRawMin, Result::kRawMax);
-  RV const rhs_raw =
-      ConvertRawScaleTo<RV>(rhs.RawValue(), R::kScaleExp, Result::kScaleExp,
-                            Result::kRawMin, Result::kRawMax);
-  return Result::FromRaw(RepFromRawValue<ResultRep>(
-      SaturatingSub32(lhs_raw, rhs_raw, Result::kRawMin, Result::kRawMax)));
+  if constexpr (Result::kIsWide || sizeof(decltype(lhs.RawValue())) == 8 ||
+                sizeof(decltype(rhs.RawValue())) == 8) {
+    const auto a = lhs.RawValue();
+    const auto b = rhs.RawValue();
+    return Result::FromRaw(RepFromRawValue<ResultRep>(
+        AddScaled(Magnitude64(a), L::kScaleExp, IsNegative(a), Magnitude64(b),
+                  R::kScaleExp, !IsNegative(b), Result::kScaleExp,
+                  Result::kRawMin, Result::kRawMax)));
+  } else {
+    using RV = typename Result::rep_value_type;
+    RV const lhs_raw =
+        ConvertRawScaleTo<RV>(lhs.RawValue(), L::kScaleExp, Result::kScaleExp,
+                              Result::kRawMin, Result::kRawMax);
+    RV const rhs_raw =
+        ConvertRawScaleTo<RV>(rhs.RawValue(), R::kScaleExp, Result::kScaleExp,
+                              Result::kRawMin, Result::kRawMax);
+    return Result::FromRaw(RepFromRawValue<ResultRep>(
+        SaturatingSub32(lhs_raw, rhs_raw, Result::kRawMin, Result::kRawMax)));
+  }
 }
 
 template <typename ResultRep, auto ResultMax, typename L, typename R>
 constexpr FixedPoint<ResultRep, ResultMax> MulFixedPoint(L lhs, R rhs) {
   using Result = FixedPoint<ResultRep, ResultMax>;
   const int scale_adjust = L::kScaleExp + R::kScaleExp - Result::kScaleExp;
-  bool const lneg = std::is_signed_v<typename L::rep_value_type> &&
-                    lhs.RawValue() < static_cast<typename L::rep_value_type>(0);
-  bool const rneg = std::is_signed_v<typename R::rep_value_type> &&
-                    rhs.RawValue() < static_cast<typename R::rep_value_type>(0);
-  std::uint32_t a = 0;
-  std::uint32_t b = 0;
-  if constexpr (std::is_signed_v<typename L::rep_value_type>) {
-    a = integer_math::AbsI32ToU32(static_cast<std::int32_t>(lhs.RawValue()));
+  if constexpr (Result::kIsWide || sizeof(decltype(lhs.RawValue())) == 8 ||
+                sizeof(decltype(rhs.RawValue())) == 8) {
+    const auto a = lhs.RawValue();
+    const auto b = rhs.RawValue();
+    return Result::FromRaw(RepFromRawValue<ResultRep>(ScaleMagnitude(
+        WideMul(Magnitude64(a), Magnitude64(b)), scale_adjust,
+        IsNegative(a) != IsNegative(b), Result::kRawMin, Result::kRawMax)));
   } else {
-    a = static_cast<std::uint32_t>(lhs.RawValue());
+    bool const lneg =
+        std::is_signed_v<typename L::rep_value_type> &&
+        lhs.RawValue() < static_cast<typename L::rep_value_type>(0);
+    bool const rneg =
+        std::is_signed_v<typename R::rep_value_type> &&
+        rhs.RawValue() < static_cast<typename R::rep_value_type>(0);
+    std::uint32_t a = 0;
+    std::uint32_t b = 0;
+    if constexpr (std::is_signed_v<typename L::rep_value_type>) {
+      a = integer_math::AbsI32ToU32(static_cast<std::int32_t>(lhs.RawValue()));
+    } else {
+      a = static_cast<std::uint32_t>(lhs.RawValue());
+    }
+    if constexpr (std::is_signed_v<typename R::rep_value_type>) {
+      b = integer_math::AbsI32ToU32(static_cast<std::int32_t>(rhs.RawValue()));
+    } else {
+      b = static_cast<std::uint32_t>(rhs.RawValue());
+    }
+    std::uint32_t hi = 0;
+    std::uint32_t lo = 0;
+    integer_math::MulU32Wide(a, b, hi, lo);
+    return FromWideProduct32<ResultRep, ResultMax>(hi, lo, lneg != rneg,
+                                                   scale_adjust);
   }
-  if constexpr (std::is_signed_v<typename R::rep_value_type>) {
-    b = integer_math::AbsI32ToU32(static_cast<std::int32_t>(rhs.RawValue()));
-  } else {
-    b = static_cast<std::uint32_t>(rhs.RawValue());
-  }
-  std::uint32_t hi = 0;
-  std::uint32_t lo = 0;
-  integer_math::MulU32Wide(a, b, hi, lo);
-  return FromWideProduct32<ResultRep, ResultMax>(hi, lo, lneg != rneg,
-                                                 scale_adjust);
 }
 
 }  // namespace fixed_point_internal
 
 template <typename RepA, auto MaxA, typename RepB, auto MaxB>
-constexpr FixedPoint<typename PromoteRep<RepA, RepB>::type, MaxA + MaxB>
-operator+(FixedPoint<RepA, MaxA> lhs, FixedPoint<RepB, MaxB> rhs) {
+constexpr auto operator+(FixedPoint<RepA, MaxA> lhs,
+                         FixedPoint<RepB, MaxB> rhs) {
   using ResultRep = typename PromoteRep<RepA, RepB>::type;
-  return fixed_point_internal::AddFixedPoint<ResultRep, MaxA + MaxB>(lhs, rhs);
+  constexpr bool wide =
+      sizeof(typename numeric_traits<ResultRep>::rep_value_type) == 8;
+  constexpr auto bound =
+      fixed_point_internal::OperatorBound<false, wide, MaxA, MaxB>();
+  return fixed_point_internal::AddFixedPoint<ResultRep, bound>(lhs, rhs);
 }
 
 template <typename RepA, auto MaxA, typename RepB, auto MaxB>
-constexpr FixedPoint<typename PromoteRep<RepA, RepB>::type, MaxA + MaxB>
-operator-(FixedPoint<RepA, MaxA> lhs, FixedPoint<RepB, MaxB> rhs) {
+constexpr auto operator-(FixedPoint<RepA, MaxA> lhs,
+                         FixedPoint<RepB, MaxB> rhs) {
   using ResultRep = typename PromoteRep<RepA, RepB>::type;
-  return fixed_point_internal::SubFixedPoint<ResultRep, MaxA + MaxB>(lhs, rhs);
+  constexpr bool wide =
+      sizeof(typename numeric_traits<ResultRep>::rep_value_type) == 8;
+  constexpr auto bound =
+      fixed_point_internal::OperatorBound<false, wide, MaxA, MaxB>();
+  return fixed_point_internal::SubFixedPoint<ResultRep, bound>(lhs, rhs);
 }
 
 template <typename RepA, auto MaxA, typename RepB, auto MaxB>
-constexpr FixedPoint<typename PromoteRep<RepA, RepB>::type, MaxA * MaxB>
-operator*(FixedPoint<RepA, MaxA> lhs, FixedPoint<RepB, MaxB> rhs) {
+constexpr auto operator*(FixedPoint<RepA, MaxA> lhs,
+                         FixedPoint<RepB, MaxB> rhs) {
   using ResultRep = typename PromoteRep<RepA, RepB>::type;
-  return fixed_point_internal::MulFixedPoint<ResultRep, MaxA * MaxB>(lhs, rhs);
+  constexpr bool wide =
+      sizeof(typename numeric_traits<ResultRep>::rep_value_type) == 8;
+  constexpr auto bound =
+      fixed_point_internal::OperatorBound<true, wide, MaxA, MaxB>();
+  return fixed_point_internal::MulFixedPoint<ResultRep, bound>(lhs, rhs);
 }
 
 template <typename Rep, auto Max, std::integral T>
-consteval FixedPoint<Rep, Max + Max> operator+(FixedPoint<Rep, Max> lhs,
-                                               T rhs) {
+consteval auto operator+(FixedPoint<Rep, Max> lhs, T rhs) {
   return lhs + FixedPoint<Rep, Max>{rhs};
 }
 
 template <typename Rep, auto Max, std::integral T>
-consteval FixedPoint<Rep, Max + Max> operator+(T lhs,
-                                               FixedPoint<Rep, Max> rhs) {
+consteval auto operator+(T lhs, FixedPoint<Rep, Max> rhs) {
   return FixedPoint<Rep, Max>{lhs} + rhs;
 }
 
@@ -1043,7 +1222,6 @@ constexpr Target MulTo(L lhs, R rhs) {
 
 template <typename Target, typename L, typename R>
 constexpr Target DivTo(L lhs, R rhs) {
-  using TR = typename Target::rep_value_type;
   using LR = typename L::rep_value_type;
   using RR = typename R::rep_value_type;
   const auto lhs_raw = lhs.RawValue();
@@ -1064,56 +1242,67 @@ constexpr Target DivTo(L lhs, R rhs) {
   bool const lneg = std::is_signed_v<LR> && lhs_raw < static_cast<LR>(0);
   bool const rneg = std::is_signed_v<RR> && rhs_raw < static_cast<RR>(0);
   bool const negative = lneg != rneg;
-  std::uint32_t a = 0;
-  std::uint32_t d = 0;
-  if constexpr (std::is_signed_v<LR>) {
-    a = integer_math::AbsI32ToU32(static_cast<std::int32_t>(lhs_raw));
+  if constexpr (sizeof(typename Target::rep_value_type) == 8 ||
+                sizeof(LR) == 8 || sizeof(RR) == 8) {
+    return Target::FromRaw(
+        fixed_point_internal::RepFromRawValue<typename Target::rep_type>(
+            fixed_point_internal::ScaleRatio(
+                fixed_point_internal::Magnitude64(lhs_raw),
+                fixed_point_internal::Magnitude64(rhs_raw), scale_adjust,
+                negative, Target::kRawMin, Target::kRawMax)));
   } else {
-    a = static_cast<std::uint32_t>(lhs_raw);
-  }
-  if constexpr (std::is_signed_v<RR>) {
-    d = integer_math::AbsI32ToU32(static_cast<std::int32_t>(rhs_raw));
-  } else {
-    d = static_cast<std::uint32_t>(rhs_raw);
-  }
-  std::uint32_t hi = 0;
-  std::uint32_t lo = a;
-  std::uint32_t dhi = 0;
-  std::uint32_t dlo = d;
-  if (scale_adjust > 0) {
-    if (!integer_math::ShlU32WideChecked(hi, lo,
-                                         static_cast<unsigned>(scale_adjust))) {
+    using TR = typename Target::rep_value_type;
+    std::uint32_t a = 0;
+    std::uint32_t d = 0;
+    if constexpr (std::is_signed_v<LR>) {
+      a = integer_math::AbsI32ToU32(static_cast<std::int32_t>(lhs_raw));
+    } else {
+      a = static_cast<std::uint32_t>(lhs_raw);
+    }
+    if constexpr (std::is_signed_v<RR>) {
+      d = integer_math::AbsI32ToU32(static_cast<std::int32_t>(rhs_raw));
+    } else {
+      d = static_cast<std::uint32_t>(rhs_raw);
+    }
+    std::uint32_t hi = 0;
+    std::uint32_t lo = a;
+    std::uint32_t dhi = 0;
+    std::uint32_t dlo = d;
+    if (scale_adjust > 0) {
+      if (!integer_math::ShlU32WideChecked(
+              hi, lo, static_cast<unsigned>(scale_adjust))) {
+        return negative ? Target::FromRaw(Target::kRawMin)
+                        : Target::FromRaw(Target::kRawMax);
+      }
+    } else if (scale_adjust < 0) {
+      if (!integer_math::ShlU32WideChecked(
+              dhi, dlo, static_cast<unsigned>(-scale_adjust))) {
+        return Target::FromRaw(static_cast<TR>(0));
+      }
+    }
+    while (dhi != 0U) {
+      integer_math::ShrU32Wide(hi, lo, 1U, false);
+      integer_math::ShrU32Wide(dhi, dlo, 1U, false);
+    }
+    if (dlo == 0U) {
       return negative ? Target::FromRaw(Target::kRawMin)
                       : Target::FromRaw(Target::kRawMax);
     }
-  } else if (scale_adjust < 0) {
-    if (!integer_math::ShlU32WideChecked(
-            dhi, dlo, static_cast<unsigned>(-scale_adjust))) {
-      return Target::FromRaw(static_cast<TR>(0));
+    std::uint32_t q = 0;
+    std::uint32_t rem = 0;
+    if (!integer_math::DivU32Wide(hi, lo, dlo, q, rem)) {
+      return negative ? Target::FromRaw(Target::kRawMin)
+                      : Target::FromRaw(Target::kRawMax);
     }
-  }
-  while (dhi != 0U) {
-    integer_math::ShrU32Wide(hi, lo, 1U, false);
-    integer_math::ShrU32Wide(dhi, dlo, 1U, false);
-  }
-  if (dlo == 0U) {
-    return negative ? Target::FromRaw(Target::kRawMin)
-                    : Target::FromRaw(Target::kRawMax);
-  }
-  std::uint32_t q = 0;
-  std::uint32_t rem = 0;
-  if (!integer_math::DivU32Wide(hi, lo, dlo, q, rem)) {
-    return negative ? Target::FromRaw(Target::kRawMin)
-                    : Target::FromRaw(Target::kRawMax);
-  }
-  if (rem >= dlo - rem) {
-    if (q != std::numeric_limits<std::uint32_t>::max()) {
-      ++q;
+    if (rem >= dlo - rem) {
+      if (q != std::numeric_limits<std::uint32_t>::max()) {
+        ++q;
+      }
     }
+    return fixed_point_internal::FromWideProduct32<typename Target::rep_type,
+                                                   Target::kDeclaredMax>(
+        0U, q, negative, 0);
   }
-  return fixed_point_internal::FromWideProduct32<typename Target::rep_type,
-                                                 Target::kDeclaredMax>(
-      0U, q, negative, 0);
 }
 
 template <typename Rep, auto Max>

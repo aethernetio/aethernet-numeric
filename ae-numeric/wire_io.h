@@ -127,6 +127,9 @@ struct wire_traits<FixedPoint<Rep, Max>> {
 
   static DeserializeResult<T> Deserialize(std::uint8_t const* in,
                                           std::size_t len) {
+    if constexpr (T::kIsWide) {
+      if (len < kMaxWireBytes) return {T{}, 0};
+    }
     auto const rep_result = RepTraits::Deserialize(in, len);
     return {T::FromRaw(rep_result.value), rep_result.bytes_read};
   }

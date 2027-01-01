@@ -17,6 +17,7 @@
 #ifndef AE_NUMERIC_TEXT_IO_H_
 #define AE_NUMERIC_TEXT_IO_H_
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <limits>
@@ -446,42 +447,194 @@ struct TextIO<TieredInt<WireCell, TierMaxVals...>> {
   }
 };
 
+namespace text_io_internal {
+
+// Little-endian decimal digits. Scaling a 64-bit raw magnitude by 2^e
+// is equivalent to multiplying by 5^-e and placing the decimal point
+// -e places from the right when e is negative.
+template <typename T>
+inline constexpr std::size_t kWideTextSize =
+    23 + T::kFractionBits + T::kLeftShift;
+
+template <typename T>
+std::to_chars_result FormatWideFixed(char* first, char* last, T value) {
+  char digits[kWideTextSize<T>]{};
+  const auto raw = value.RawValue();
+  auto magnitude = fixed_point_internal::Magnitude64(raw);
+  std::size_t size = 0;
+  do {
+    digits[size++] = static_cast<char>(magnitude % 10);
+    magnitude /= 10;
+  } while (magnitude != 0);
+
+  constexpr int fraction = T::kFractionBits;
+  constexpr int factor = fraction > 0 ? 5 : 2;
+  if (raw != 0) {
+    for (int i = 0; i < fraction + T::kLeftShift; ++i) {
+      int carry = 0;
+      for (std::size_t j = 0; j < size; ++j) {
+        const int digit = digits[j] * factor + carry;
+        digits[j] = static_cast<char>(digit % 10);
+        carry = digit / 10;
+      }
+      if (carry != 0) digits[size++] = static_cast<char>(carry);
+    }
+  }
+  const auto places = static_cast<std::size_t>(fraction);
+  const std::size_t top = std::max(size, places + 1);
+  std::size_t bottom = 0;
+  while (bottom < places && digits[bottom] == 0) ++bottom;
+  const bool negative = fixed_point_internal::IsNegative(raw);
+  const std::size_t needed = top - bottom + (bottom < places) + negative;
+  if (static_cast<std::size_t>(last - first) < needed) {
+    return {last, std::errc::value_too_large};
+  }
+  if (negative) *first++ = '-';
+  for (std::size_t i = top; i > bottom; --i) {
+    *first++ = static_cast<char>('0' + digits[i - 1]);
+    if (i - 1 == places && bottom < places) *first++ = '.';
+  }
+  return {first, {}};
+}
+
+template <typename T>
+std::from_chars_result ParseWideFixed(const char* first, const char* last,
+                                      T& value) {
+  using fixed_point_internal::Magnitude64;
+  constexpr auto invalid = std::errc::invalid_argument;
+  constexpr auto overflow = std::errc::result_out_of_range;
+  const char* cursor = first;
+  const bool negative = cursor != last && *cursor == '-';
+  if (cursor != last && (*cursor == '-' || *cursor == '+')) ++cursor;
+  const char* whole = cursor;
+  while (cursor != last && IsDigit(*cursor)) ++cursor;
+  const char* whole_end = cursor;
+  const char* fraction = last;
+  if (cursor != last && *cursor == '.') {
+    fraction = ++cursor;
+    while (cursor != last && IsDigit(*cursor)) ++cursor;
+    if (cursor == fraction) return {first, invalid};
+  }
+  if (cursor != last || (whole == whole_end && fraction == last)) {
+    return {first, invalid};
+  }
+  if constexpr (!T::kIsSigned) {
+    if (negative &&
+        std::any_of(whole, last, [](char c) { return c >= '1' && c <= '9'; })) {
+      return {first, overflow};
+    }
+  }
+  while (whole != whole_end && *whole == '0') ++whole;
+
+  // Divide the whole portion by 2^e in decimal for coarse scales. The
+  // highest discarded binary bit alone determines nearest rounding.
+  char digits[20 + T::kLeftShift]{};
+  const auto count = static_cast<std::size_t>(whole_end - whole);
+  if (count > sizeof(digits)) return {first, overflow};
+  for (std::size_t i = 0; i < count; ++i) {
+    digits[i] = static_cast<char>(whole[i] - '0');
+  }
+  unsigned round_up = 0;
+  for (int step = 0; step < T::kLeftShift; ++step) {
+    round_up = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      const unsigned digit = 10 * round_up + digits[i];
+      digits[i] = static_cast<char>(digit / 2);
+      round_up = digit % 2;
+    }
+  }
+  const auto limit = Magnitude64(negative ? T::kRawMin : T::kRawMax);
+  std::uint64_t raw = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!integer_math::MulU64Checked(raw, 10, raw) ||
+        !integer_math::AddU64Checked(raw, digits[i], raw)) {
+      return {first, overflow};
+    }
+  }
+
+  if constexpr (T::kLeftShift == 0) {
+    // The rounding thresholds have at most fraction_bits + 1 decimal
+    // places. Further digits cannot move a truncated prefix across one.
+    char decimal[T::kFractionBits + 1]{};
+    const auto used = std::min<std::size_t>(sizeof(decimal), last - fraction);
+    for (std::size_t i = 0; i < used; ++i) {
+      decimal[i] = static_cast<char>(fraction[i] - '0');
+    }
+    for (int bit = 0; bit <= T::kFractionBits; ++bit) {
+      unsigned carry = 0;
+      for (std::size_t i = used; i != 0; --i) {
+        const unsigned doubled = 2 * decimal[i - 1] + carry;
+        decimal[i - 1] = static_cast<char>(doubled % 10);
+        carry = doubled / 10;
+      }
+      if (bit == T::kFractionBits) {
+        round_up = carry;
+      } else {
+        if (raw > UINT64_MAX / 2) return {first, overflow};
+        raw = 2 * raw + carry;
+      }
+    }
+  }
+  if (raw > limit || round_up > limit - raw) {
+    return {first, overflow};
+  }
+  value = T::FromRaw(fixed_point_internal::ClampMagnitude(
+      {0, raw + round_up}, negative, T::kRawMin, T::kRawMax));
+  return {last, {}};
+}
+
+}  // namespace text_io_internal
+
 template <typename Rep, auto Max>
 struct TextIO<FixedPoint<Rep, Max>> {
   using T = FixedPoint<Rep, Max>;
   using RepValue = typename T::rep_value_type;
 
-  static constexpr std::size_t kMaxTextSize =
-      text_io_internal::CountDigits10Signed(
-          static_cast<std::int64_t>(T::kRawMax)) +
-      static_cast<std::size_t>(T::kFractionBits) + 4;
+  static constexpr std::size_t kMaxTextSize = [] {
+    if constexpr (T::kIsWide) {
+      return text_io_internal::kWideTextSize<T>;
+    } else {
+      return text_io_internal::CountDigits10Signed(
+                 static_cast<std::int64_t>(T::kRawMax)) +
+             static_cast<std::size_t>(T::kFractionBits) + 4;
+    }
+  }();
 
   static std::to_chars_result ToChars(char* first, char* last, T value) {
-    return text_io_internal::FormatFixedPointScaled(
-        first, last, value.RawValue(), T::kScaleExp, T::kIsSigned);
+    if constexpr (T::kIsWide) {
+      return text_io_internal::FormatWideFixed(first, last, value);
+    } else {
+      return text_io_internal::FormatFixedPointScaled(
+          first, last, value.RawValue(), T::kScaleExp, T::kIsSigned);
+    }
   }
 
   static std::from_chars_result FromChars(char const* first, char const* last,
                                           T& value) {
-    std::string_view const text(first, static_cast<std::size_t>(last - first));
-    auto parsed = text_io_internal::NormalizeDecimal(
-        text_io_internal::ParseDecimal(text));
-    if (!parsed.ok) {
-      return {first, std::errc::invalid_argument};
-    }
-    if (parsed.negative) {
-      parsed.num = -parsed.num;
-    }
+    if constexpr (T::kIsWide) {
+      return text_io_internal::ParseWideFixed(first, last, value);
+    } else {
+      std::string_view const text(first,
+                                  static_cast<std::size_t>(last - first));
+      auto parsed = text_io_internal::NormalizeDecimal(
+          text_io_internal::ParseDecimal(text));
+      if (!parsed.ok) {
+        return {first, std::errc::invalid_argument};
+      }
+      if (parsed.negative) {
+        parsed.num = -parsed.num;
+      }
 
-    RepValue raw = 0;
-    if (!text_io_internal::RawFromRatioInRange(parsed.num, parsed.den,
-                                               T::kScaleExp, T::kRawMin,
-                                               T::kRawMax, raw)) {
-      return {first, std::errc::result_out_of_range};
-    }
+      RepValue raw = 0;
+      if (!text_io_internal::RawFromRatioInRange(parsed.num, parsed.den,
+                                                 T::kScaleExp, T::kRawMin,
+                                                 T::kRawMax, raw)) {
+        return {first, std::errc::result_out_of_range};
+      }
 
-    value = T::FromRaw(raw);
-    return {last, std::errc()};
+      value = T::FromRaw(raw);
+      return {last, std::errc()};
+    }
   }
 };
 

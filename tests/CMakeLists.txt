@@ -127,13 +127,20 @@ target_link_libraries(${PROJECT_NAME} PRIVATE ae-numeric unity)
 ae_numeric_cxx_warnings_and_constexpr(${PROJECT_NAME})
 
 
+add_executable(test-fixed-point-64 test-fixed-point-64.cpp)
+target_link_libraries(test-fixed-point-64 PRIVATE ae-numeric unity)
+ae_numeric_cxx_warnings_and_constexpr(test-fixed-point-64)
+add_test(NAME test-fixed-point-64 COMMAND test-fixed-point-64)
+
 if(AE_ENABLE_UBSAN)
   if(AE_GNU_STYLE_CXX)
     # Prefer trap-on-error so MinGW builds do not require libubsan.
-    target_compile_options(${PROJECT_NAME} PRIVATE
-      -fsanitize=undefined -fsanitize-undefined-trap-on-error)
-    target_link_options(${PROJECT_NAME} PRIVATE
-      -fsanitize=undefined -fsanitize-undefined-trap-on-error)
+    foreach(target IN ITEMS ${PROJECT_NAME} test-fixed-point-64)
+      target_compile_options(${target} PRIVATE
+        -fsanitize=undefined -fsanitize-undefined-trap-on-error)
+      target_link_options(${target} PRIVATE
+        -fsanitize=undefined -fsanitize-undefined-trap-on-error)
+    endforeach()
   else()
     message(WARNING "AE_ENABLE_UBSAN ignored: unsupported compiler")
   endif()
@@ -169,6 +176,7 @@ add_test(NAME ${PROJECT_NAME} COMMAND $<TARGET_FILE:${PROJECT_NAME}>)
 # success (WILL_FAIL).
 foreach(fail_case
     construct_out_of_range
+    construct_fixed_point_64_out_of_range
     add_out_of_range
     exp_construct_out_of_range
     exp_float_runtime
